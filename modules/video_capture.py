@@ -28,8 +28,14 @@ class VideoCapturer:
                     f"Invalid device index {device_index}. Available devices: {len(devices)}"
                 )
 
-    def start(self, width: int = 960, height: int = 540, fps: int = 60) -> bool:
-        """Initialize and start video capture"""
+    def start(
+        self,
+        width: int = 960,
+        height: int = 540,
+        fps: int = 60,
+        prefer_mjpeg: bool = False,
+    ) -> bool:
+        """Initialize and start video capture. prefer_mjpeg helps 4K UVC devices stay within USB bandwidth."""
         try:
             if platform.system() == "Windows":
                 # Windows-specific capture methods
@@ -55,7 +61,9 @@ class VideoCapturer:
             if not self.cap or not self.cap.isOpened():
                 raise RuntimeError("Failed to open camera")
 
-            # Configure format
+            if prefer_mjpeg:
+                self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
             self.cap.set(cv2.CAP_PROP_FPS, fps)

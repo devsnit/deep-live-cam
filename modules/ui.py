@@ -7,6 +7,7 @@ from modules.gpu_processing import gpu_cvt_color, gpu_resize, gpu_flip
 from PIL import Image, ImageOps
 import time
 import json
+import traceback
 import queue
 import threading
 import numpy as np
@@ -17,11 +18,16 @@ import modules.metadata
 from modules.face_analyser import (
     get_one_face,
     get_many_faces,
+    get_one_face_live,
+    get_many_faces_live,
     get_unique_faces_from_target_image,
     get_unique_faces_from_target_video,
     add_blank_map,
     has_valid_map,
     simplify_maps,
+    load_source_face_for_simple_mode,
+    source_paths_fingerprint,
+    effective_source_paths,
 )
 from modules.capturer import get_video_frame, get_video_frame_total
 from modules.processors.frame.core import get_frame_processors_modules
@@ -70,10 +76,19 @@ ROOT_HEIGHT = 800
 ROOT_WIDTH = 600
 
 PREVIEW = None
-PREVIEW_MAX_HEIGHT = 700
-PREVIEW_MAX_WIDTH = 1200
-PREVIEW_DEFAULT_WIDTH = 960
-PREVIEW_DEFAULT_HEIGHT = 540
+# Cap live preview window (fits processed frame); keep modest default startup size.
+PREVIEW_MAX_WIDTH = 1280
+PREVIEW_MAX_HEIGHT = 720
+# Used when CLI did not set live_capture_* (no --live-width / --live-4k).
+PREVIEW_DEFAULT_WIDTH = 1280
+PREVIEW_DEFAULT_HEIGHT = 720
+
+
+def get_live_preview_dimensions() -> Tuple[int, int]:
+    w = modules.globals.live_capture_width or PREVIEW_DEFAULT_WIDTH
+    h = modules.globals.live_capture_height or PREVIEW_DEFAULT_HEIGHT
+    return (w, h)
+
 
 POPUP_WIDTH = 750
 POPUP_HEIGHT = 810
@@ -138,6 +153,11 @@ def save_switch_states():
         "mouth_mask": modules.globals.mouth_mask,
         "show_mouth_mask_box": modules.globals.show_mouth_mask_box,
         "mouth_mask_size": modules.globals.mouth_mask_size,
+        "preserve_source_forehead_live": modules.globals.preserve_source_forehead_live,
+        "enhancer_strength": modules.globals.enhancer_strength,
+        "enhancer_preserve_mouth": modules.globals.enhancer_preserve_mouth,
+        "enhancer_color_match": modules.globals.enhancer_color_match,
+        "enhancer_face_shape_mask": modules.globals.enhancer_face_shape_mask,
     }
     with open("switch_states.json", "w") as f:
         json.dump(switch_states, f)
@@ -163,9 +183,137 @@ def load_switch_states():
         # mouth_mask is driven by the slider: on if size > 0, off if 0
         modules.globals.mouth_mask = modules.globals.mouth_mask_size > 0
         modules.globals.show_mouth_mask_box = False  # always start hidden
+        modules.globals.preserve_source_forehead_live = switch_states.get(
+            "preserve_source_forehead_live", False
+        )
+        modules.globals.enhancer_strength = float(
+            switch_states.get("enhancer_strength", 1.0)
+        )
+        modules.globals.enhancer_preserve_mouth = float(
+            switch_states.get("enhancer_preserve_mouth", 0.0)
+        )
+        modules.globals.enhancer_color_match = bool(
+            switch_states.get("enhancer_color_match", True)
+        )
+        modules.globals.enhancer_face_shape_mask = bool(
+            switch_states.get("enhancer_face_shape_mask", True)
+        )
     except FileNotFoundError:
         # If the file doesn't exist, use default values
         pass
+
+
+ENHANCER_SETTINGS_POPUP = None
+
+
+def open_enhancer_settings(parent: ctk.CTk) -> None:
+    """Popup with fine-tuning controls for the face enhancer pipeline."""
+    global ENHANCER_SETTINGS_POPUP
+
+    if ENHANCER_SETTINGS_POPUP is not None and ENHANCER_SETTINGS_POPUP.winfo_exists():
+        ENHANCER_SETTINGS_POPUP.lift()
+        ENHANCER_SETTINGS_POPUP.focus_force()
+        return
+
+    popup = ctk.CTkToplevel(parent)
+    popup.title("Enhancer Settings")
+    popup.geometry("460x360")
+    popup.transient(parent)
+    ENHANCER_SETTINGS_POPUP = popup
+
+    def _on_close():
+        global ENHANCER_SETTINGS_POPUP
+        save_switch_states()
+        ENHANCER_SETTINGS_POPUP = None
+        popup.destroy()
+
+    popup.protocol("WM_DELETE_WINDOW", _on_close)
+
+    # 1) Strength (0..1)
+    strength_var = ctk.DoubleVar(value=float(modules.globals.enhancer_strength))
+    strength_value_label = ctk.CTkLabel(
+        popup, text=f"Strength: {int(strength_var.get() * 100)}%"
+    )
+    strength_value_label.place(relx=0.05, rely=0.06, relwidth=0.9, relheight=0.06)
+
+    def on_strength(v: float):
+        modules.globals.enhancer_strength = float(v)
+        strength_value_label.configure(text=f"Strength: {int(float(v) * 100)}%")
+
+    strength_slider = ctk.CTkSlider(
+        popup, from_=0.0, to=1.0, variable=strength_var, command=on_strength
+    )
+    strength_slider.place(relx=0.05, rely=0.14, relwidth=0.9, relheight=0.05)
+    ToolTip(
+        strength_slider,
+        "0% = no enhancement (original), 100% = full enhancer output. "
+        "Lower values reduce the 'plastic' look.",
+    )
+
+    # 2) Preserve mouth (0..1) — the teeth fix
+    mouth_var = ctk.DoubleVar(value=float(modules.globals.enhancer_preserve_mouth))
+    mouth_value_label = ctk.CTkLabel(
+        popup,
+        text=f"Preserve Mouth/Teeth: {int(mouth_var.get() * 100)}%",
+    )
+    mouth_value_label.place(relx=0.05, rely=0.26, relwidth=0.9, relheight=0.06)
+
+    def on_mouth(v: float):
+        modules.globals.enhancer_preserve_mouth = float(v)
+        mouth_value_label.configure(
+            text=f"Preserve Mouth/Teeth: {int(float(v) * 100)}%"
+        )
+
+    mouth_slider = ctk.CTkSlider(
+        popup, from_=0.0, to=1.0, variable=mouth_var, command=on_mouth
+    )
+    mouth_slider.place(relx=0.05, rely=0.34, relwidth=0.9, relheight=0.05)
+    ToolTip(
+        mouth_slider,
+        "How much of the original (swapped) mouth region is kept over the enhanced face. "
+        "Increase this if teeth look wrong or 'painted'.",
+    )
+
+    # 3) Color match toggle
+    color_var = ctk.BooleanVar(value=bool(modules.globals.enhancer_color_match))
+
+    def on_color():
+        modules.globals.enhancer_color_match = bool(color_var.get())
+
+    color_switch = ctk.CTkSwitch(
+        popup,
+        text="Match color/tone to original face",
+        variable=color_var,
+        command=on_color,
+    )
+    color_switch.place(relx=0.05, rely=0.46, relwidth=0.9, relheight=0.06)
+    ToolTip(
+        color_switch,
+        "LAB-space color transfer so enhanced face keeps the tone/lighting of the original.",
+    )
+
+    # 4) Face-shape mask toggle
+    shape_var = ctk.BooleanVar(value=bool(modules.globals.enhancer_face_shape_mask))
+
+    def on_shape():
+        modules.globals.enhancer_face_shape_mask = bool(shape_var.get())
+
+    shape_switch = ctk.CTkSwitch(
+        popup,
+        text="Face-shaped mask (recommended)",
+        variable=shape_var,
+        command=on_shape,
+    )
+    shape_switch.place(relx=0.05, rely=0.56, relwidth=0.9, relheight=0.06)
+    ToolTip(
+        shape_switch,
+        "Blend using the face's convex-hull outline instead of a rectangle. "
+        "Removes visible edges around the forehead/jaw.",
+    )
+
+    # Close button
+    close_btn = ctk.CTkButton(popup, text="Close", command=_on_close)
+    close_btn.place(relx=0.35, rely=0.85, relwidth=0.3, relheight=0.09)
 
 
 def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.CTk:
@@ -195,7 +343,10 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
         root, text=_("Select a face"), cursor="hand2", command=lambda: select_source_path()
     )
     select_face_button.place(relx=0.1, rely=0.30, relwidth=0.24, relheight=0.1)
-    ToolTip(select_face_button, _("Choose the source face image to swap onto the target"))
+    ToolTip(
+        select_face_button,
+        _("Choose one or more photos of the same person (embeddings averaged for a steadier swap)"),
+    )
 
     random_face_button = ctk.CTkButton(
         root, text="🔄", cursor="hand2", width=30, command=lambda: fetch_random_face()
@@ -285,7 +436,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
             save_switch_states(),
         ),
     )
-    color_correction_switch.place(relx=0.6, rely=0.57)
+    color_correction_switch.place(relx=0.6, rely=0.588)
     ToolTip(color_correction_switch, _("Fix blue/green color cast from some webcams"))
 
     #    nsfw_value = ctk.BooleanVar(value=modules.globals.nsfw_filter)
@@ -307,6 +458,31 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
     map_faces_switch.place(relx=0.1, rely=0.52)
     ToolTip(map_faces_switch, _("Manually assign which source face maps to which target face"))
 
+    preserve_forehead_value = ctk.BooleanVar(
+        value=getattr(modules.globals, "preserve_source_forehead_live", False)
+    )
+    preserve_forehead_switch = ctk.CTkSwitch(
+        root,
+        text=_("Keep forehead from source (Live)"),
+        variable=preserve_forehead_value,
+        cursor="hand2",
+        command=lambda: (
+            setattr(
+                modules.globals,
+                "preserve_source_forehead_live",
+                preserve_forehead_value.get(),
+            ),
+            save_switch_states(),
+        ),
+    )
+    preserve_forehead_switch.place(relx=0.1, rely=0.555, relwidth=0.48, relheight=0.028)
+    ToolTip(
+        preserve_forehead_switch,
+        _(
+            "Live only: blend forehead/tattoo from the source photo onto the swap (single face; use best photo if multi-source)"
+        ),
+    )
+
     poisson_blend_value = ctk.BooleanVar(value=modules.globals.poisson_blend)
     poisson_blend_switch = ctk.CTkSwitch(
         root,
@@ -318,7 +494,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
             save_switch_states(),
         ),
     )
-    poisson_blend_switch.place(relx=0.1, rely=0.57)
+    poisson_blend_switch.place(relx=0.1, rely=0.588)
     ToolTip(poisson_blend_switch, _("Blend face edges smoothly using Poisson blending"))
 
     show_fps_value = ctk.BooleanVar(value=modules.globals.show_fps)
@@ -342,19 +518,19 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
     start_button = ctk.CTkButton(
         root, text=_("Start"), cursor="hand2", command=lambda: analyze_target(start, root)
     )
-    start_button.place(relx=0.15, rely=0.78, relwidth=0.2, relheight=0.04)
+    start_button.place(relx=0.15, rely=0.788, relwidth=0.2, relheight=0.04)
     ToolTip(start_button, _("Begin processing the target image/video with selected face"))
 
     stop_button = ctk.CTkButton(
         root, text=_("Destroy"), cursor="hand2", command=lambda: destroy()
     )
-    stop_button.place(relx=0.4, rely=0.78, relwidth=0.2, relheight=0.04)
+    stop_button.place(relx=0.4, rely=0.788, relwidth=0.2, relheight=0.04)
     ToolTip(stop_button, _("Stop processing and close the application"))
 
     preview_button = ctk.CTkButton(
         root, text=_("Preview"), cursor="hand2", command=lambda: toggle_preview()
     )
-    preview_button.place(relx=0.65, rely=0.78, relwidth=0.2, relheight=0.04)
+    preview_button.place(relx=0.65, rely=0.788, relwidth=0.2, relheight=0.04)
     ToolTip(preview_button, _("Show/hide a preview of the processed output"))
 
     # --- Camera Selection ---
@@ -434,7 +610,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
         save_switch_states()
 
     enhancer_label = ctk.CTkLabel(root, text="Face Enhancer:")
-    enhancer_label.place(relx=0.1, rely=0.62, relwidth=0.2, relheight=0.03)
+    enhancer_label.place(relx=0.1, rely=0.628, relwidth=0.2, relheight=0.03)
 
     enhancer_dropdown = ctk.CTkOptionMenu(
         root,
@@ -442,8 +618,19 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
         values=enhancer_options,
         command=on_enhancer_change,
     )
-    enhancer_dropdown.place(relx=0.35, rely=0.62, relwidth=0.3, relheight=0.03)
+    enhancer_dropdown.place(relx=0.35, rely=0.628, relwidth=0.3, relheight=0.03)
     ToolTip(enhancer_dropdown, _("Select a face enhancement model (None = no enhancement)"))
+
+    enhancer_settings_button = ctk.CTkButton(
+        root,
+        text="⚙ Tune",
+        command=lambda: open_enhancer_settings(root),
+    )
+    enhancer_settings_button.place(relx=0.67, rely=0.628, relwidth=0.18, relheight=0.03)
+    ToolTip(
+        enhancer_settings_button,
+        _("Fine-tune enhancer: strength, mouth/teeth preservation, color match"),
+    )
 
     # 1) Define a DoubleVar for transparency (0 = fully transparent, 1 = fully opaque)
     transparency_var = ctk.DoubleVar(value=1.0)
@@ -466,7 +653,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
 
     # 2) Transparency label and slider
     transparency_label = ctk.CTkLabel(root, text="Transparency:")
-    transparency_label.place(relx=0.15, rely=0.66, relwidth=0.2, relheight=0.03)
+    transparency_label.place(relx=0.15, rely=0.668, relwidth=0.2, relheight=0.03)
 
     transparency_slider = ctk.CTkSlider(
         root,
@@ -482,7 +669,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
         border_width=1,
         corner_radius=3,
     )
-    transparency_slider.place(relx=0.35, rely=0.67, relwidth=0.5, relheight=0.02)
+    transparency_slider.place(relx=0.35, rely=0.678, relwidth=0.5, relheight=0.02)
     ToolTip(transparency_slider, _("Blend between original and swapped face (0% = original, 100% = fully swapped)"))
 
     # 3) Sharpness label & slider
@@ -492,7 +679,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
         update_status(f"Sharpness set to {value:.1f}")
 
     sharpness_label = ctk.CTkLabel(root, text="Sharpness:")
-    sharpness_label.place(relx=0.15, rely=0.69, relwidth=0.2, relheight=0.03)
+    sharpness_label.place(relx=0.15, rely=0.698, relwidth=0.2, relheight=0.03)
 
     sharpness_slider = ctk.CTkSlider(
         root,
@@ -508,7 +695,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
         border_width=1,
         corner_radius=3,
     )
-    sharpness_slider.place(relx=0.35, rely=0.70, relwidth=0.5, relheight=0.02)
+    sharpness_slider.place(relx=0.35, rely=0.708, relwidth=0.5, relheight=0.02)
     ToolTip(sharpness_slider, _("Sharpen the enhanced face output"))
 
     # 4) Mouth Mask Size slider
@@ -536,7 +723,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
             modules.globals.show_mouth_mask_box = True
 
     mouth_mask_size_label = ctk.CTkLabel(root, text="Mouth Mask:")
-    mouth_mask_size_label.place(relx=0.15, rely=0.72, relwidth=0.2, relheight=0.03)
+    mouth_mask_size_label.place(relx=0.15, rely=0.728, relwidth=0.2, relheight=0.03)
 
     mouth_mask_size_slider = ctk.CTkSlider(
         root,
@@ -552,7 +739,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
         border_width=1,
         corner_radius=3,
     )
-    mouth_mask_size_slider.place(relx=0.35, rely=0.73, relwidth=0.5, relheight=0.02)
+    mouth_mask_size_slider.place(relx=0.35, rely=0.738, relwidth=0.5, relheight=0.02)
     mouth_mask_size_slider.bind("<ButtonPress-1>", on_mouth_mask_slider_press)
     mouth_mask_size_slider.bind("<ButtonRelease-1>", on_mouth_mask_slider_release)
     ToolTip(mouth_mask_size_slider, _("0 = use swapped mouth, 100 = expose original mouth to chin area"))
@@ -560,7 +747,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
     # Status and link at the bottom
     global status_label
     status_label = ctk.CTkLabel(root, text=None, justify="center")
-    status_label.place(relx=0.1, rely=0.75, relwidth=0.8)
+    status_label.place(relx=0.1, rely=0.758, relwidth=0.8)
 
     donate_label = ctk.CTkLabel(
         root, text="Deep Live Cam", justify="center", cursor="hand2"
@@ -787,6 +974,7 @@ def fetch_random_face() -> None:
         temp_path = os.path.join(temp_dir, "deep_live_cam_random_face.jpg")
         with open(temp_path, "wb") as f:
             f.write(response.content)
+        modules.globals.source_paths = [temp_path]
         modules.globals.source_path = temp_path
         image = render_image_preview(temp_path, (200, 200))
         source_label.configure(image=image)
@@ -798,17 +986,22 @@ def select_source_path() -> None:
     global RECENT_DIRECTORY_SOURCE, img_ft, vid_ft
 
     PREVIEW.withdraw()
-    source_path = ctk.filedialog.askopenfilename(
-        title=_("select an source image"),
+    paths = ctk.filedialog.askopenfilenames(
+        title=_("Select source face image(s) — same person, multiple angles helps"),
         initialdir=RECENT_DIRECTORY_SOURCE,
         filetypes=[img_ft],
     )
-    if is_image(source_path):
-        modules.globals.source_path = source_path
-        RECENT_DIRECTORY_SOURCE = os.path.dirname(modules.globals.source_path)
-        image = render_image_preview(modules.globals.source_path, (200, 200))
+    valid = [p for p in paths if is_image(p)]
+    if valid:
+        modules.globals.source_paths = list(valid)
+        modules.globals.source_path = valid[0]
+        RECENT_DIRECTORY_SOURCE = os.path.dirname(valid[0])
+        image = render_image_preview(valid[0], (200, 200))
         source_label.configure(image=image)
+        if len(valid) > 1:
+            update_status(f"Using {len(valid)} source photos (blended identity)")
     else:
+        modules.globals.source_paths = []
         modules.globals.source_path = None
         source_label.configure(image=None)
 
@@ -823,6 +1016,7 @@ def swap_faces_paths() -> None:
         return
 
     modules.globals.source_path = target_path
+    modules.globals.source_paths = [target_path] if target_path else []
     modules.globals.target_path = source_path
 
     RECENT_DIRECTORY_SOURCE = os.path.dirname(modules.globals.source_path)
@@ -913,16 +1107,28 @@ def check_and_ignore_nsfw(target, destroy: Callable = None) -> bool:
 def fit_image_to_size(image, width: int, height: int):
     if width is None and height is None:
         return image
+    try:
+        w_dim = int(width)
+        h_dim = int(height)
+    except (TypeError, ValueError):
+        return image
+    # Tk / CTk often report winfo 0x0 or 1x1 before the window is mapped; ratio becomes 0
+    # and OpenCV resize to (0,0) yields an empty / black frame in the live preview.
+    if w_dim < 2 or h_dim < 2:
+        return image
     h, w, _ = image.shape
     ratio_h = 0.0
     ratio_w = 0.0
-    if width > height:
-        ratio_h = height / h
+    if w_dim > h_dim:
+        ratio_h = h_dim / h
     else:
-        ratio_w = width / w
+        ratio_w = w_dim / w
     ratio = max(ratio_w, ratio_h)
-    new_size = (int(ratio * w), int(ratio * h))
-    return gpu_resize(image, dsize=new_size)
+    if ratio <= 0:
+        return image
+    new_w = max(1, int(ratio * w))
+    new_h = max(1, int(ratio * h))
+    return gpu_resize(image, dsize=(new_w, new_h))
 
 
 def render_image_preview(image_path: str, size: Tuple[int, int]) -> ctk.CTkImage:
@@ -975,9 +1181,10 @@ def update_preview(frame_number: int = 0) -> None:
         for frame_processor in get_frame_processors_modules(
                 modules.globals.frame_processors
         ):
-            temp_frame = frame_processor.process_frame(
-                get_one_face(cv2.imread(modules.globals.source_path)), temp_frame
-            )
+            src_face = load_source_face_for_simple_mode()
+            if src_face is None and modules.globals.source_path:
+                src_face = get_one_face(cv2.imread(modules.globals.source_path))
+            temp_frame = frame_processor.process_frame(src_face, temp_frame)
         image = Image.fromarray(gpu_cvt_color(temp_frame, cv2.COLOR_BGR2RGB))
         image = ImageOps.contain(
             image, (PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT), Image.LANCZOS
@@ -997,7 +1204,7 @@ def webcam_preview(root: ctk.CTk, camera_index: int):
         return
 
     if not modules.globals.map_faces:
-        if modules.globals.source_path is None:
+        if not effective_source_paths():
             update_status("Please select a source image first")
             return
         create_webcam_preview(camera_index)
@@ -1071,6 +1278,20 @@ def get_available_cameras():
         return camera_indices, camera_names
 
 
+def _live_downscale_for_processing(frame: np.ndarray) -> np.ndarray:
+    """Shrink live frames before detection+swap; keeps full capture res for USB but saves GPU/CPU."""
+    lim = int(getattr(modules.globals, "live_process_max_side", None) or 0)
+    if lim <= 0:
+        return frame
+    h0, w0 = frame.shape[:2]
+    m = max(h0, w0)
+    if m <= lim:
+        return frame
+    s = lim / m
+    nw, nh = max(1, int(round(w0 * s))), max(1, int(round(h0 * s)))
+    return cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
+
+
 def _capture_thread_func(cap, capture_queue, stop_event):
     """Capture thread: reads frames from camera and puts them into the queue.
     Drops frames when the queue is full to avoid backpressure on the camera."""
@@ -1100,6 +1321,7 @@ def _detection_thread_func(latest_frame_holder, detection_result, detection_lock
     This decouples face detection (~15-30ms) from face swapping (~5-10ms)
     so the swap loop never blocks on detection, significantly improving
     live mode FPS."""
+    last_detection_time = 0.0
     while not stop_event.is_set():
         with detection_lock:
             frame = latest_frame_holder[0]
@@ -1108,13 +1330,23 @@ def _detection_thread_func(latest_frame_holder, detection_result, detection_lock
             time.sleep(0.005)
             continue
 
+        interval = float(
+            getattr(modules.globals, "live_detection_min_interval", 0.0) or 0.0
+        )
+        if interval > 0:
+            now = time.time()
+            if now - last_detection_time < interval:
+                time.sleep(min(0.012, interval - (now - last_detection_time)))
+                continue
+            last_detection_time = now
+
         if modules.globals.many_faces:
-            many = get_many_faces(frame)
+            many = get_many_faces_live(frame)
             with detection_lock:
                 detection_result['target_face'] = None
                 detection_result['many_faces'] = many
         else:
-            face = get_one_face(frame)
+            face = get_one_face_live(frame)
             with detection_lock:
                 detection_result['target_face'] = face
                 detection_result['many_faces'] = None
@@ -1130,11 +1362,12 @@ def _processing_thread_func(capture_queue, processed_queue, stop_event,
     only reads cached results so it never blocks on detection."""
     frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
     source_image = None
-    last_source_path = None
+    last_source_fingerprint: tuple | None = None
     prev_time = time.time()
     fps_update_interval = 0.5
     frame_count = 0
     fps = 0
+    last_live_error_log = 0.0
 
     while not stop_event.is_set():
         try:
@@ -1147,60 +1380,99 @@ def _processing_thread_func(capture_queue, processed_queue, stop_event,
         if modules.globals.live_mirror:
             temp_frame = gpu_flip(temp_frame, 1)
 
-        # Publish the mirrored frame for the detection thread to pick up
-        with detection_lock:
-            latest_frame_holder[0] = temp_frame
+        temp_frame = _live_downscale_for_processing(temp_frame)
+        fallback_frame = temp_frame.copy()
 
-        if not modules.globals.map_faces:
-            if modules.globals.source_path and modules.globals.source_path != last_source_path:
-                last_source_path = modules.globals.source_path
-                source_image = get_one_face(cv2.imread(modules.globals.source_path))
-
-            # Read latest detection results (brief lock to avoid blocking detection thread)
+        try:
+            # Publish the frame for the detection thread (same resolution as swap pipeline)
             with detection_lock:
-                cached_target_face = detection_result.get('target_face')
-                cached_many_faces = detection_result.get('many_faces')
+                latest_frame_holder[0] = temp_frame
 
-            for frame_processor in frame_processors:
-                if frame_processor.NAME == "DLC.FACE-ENHANCER":
-                    if modules.globals.fp_ui["face_enhancer"]:
-                        temp_frame = frame_processor.process_frame(None, temp_frame)
-                elif frame_processor.NAME == "DLC.FACE-ENHANCER-GPEN256":
-                    if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
-                        temp_frame = frame_processor.process_frame(None, temp_frame)
-                elif frame_processor.NAME == "DLC.FACE-ENHANCER-GPEN512":
-                    if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
-                        temp_frame = frame_processor.process_frame(None, temp_frame)
-                elif frame_processor.NAME == "DLC.FACE-SWAPPER":
-                    # Use cached face positions from detection thread
-                    swapped_bboxes = []
-                    if modules.globals.many_faces and cached_many_faces:
-                        result = temp_frame.copy()
-                        for t_face in cached_many_faces:
-                            result = frame_processor.swap_face(source_image, t_face, result)
-                            if hasattr(t_face, 'bbox') and t_face.bbox is not None:
-                                swapped_bboxes.append(t_face.bbox.astype(int))
-                        temp_frame = result
-                    elif cached_target_face is not None:
-                        temp_frame = frame_processor.swap_face(source_image, cached_target_face, temp_frame)
-                        if hasattr(cached_target_face, 'bbox') and cached_target_face.bbox is not None:
-                            swapped_bboxes.append(cached_target_face.bbox.astype(int))
-                    # Apply post-processing (sharpening, interpolation)
-                    temp_frame = frame_processor.apply_post_processing(temp_frame, swapped_bboxes)
-                else:
-                    temp_frame = frame_processor.process_frame(source_image, temp_frame)
-        else:
-            modules.globals.target_path = None
-            for frame_processor in frame_processors:
-                if frame_processor.NAME == "DLC.FACE-ENHANCER":
-                    if modules.globals.fp_ui["face_enhancer"]:
+            if not modules.globals.map_faces:
+                fp = source_paths_fingerprint()
+                if fp and fp != last_source_fingerprint:
+                    last_source_fingerprint = fp
+                    source_image = load_source_face_for_simple_mode()
+                    if source_image is None and modules.globals.source_path:
+                        fb = cv2.imread(modules.globals.source_path)
+                        if fb is not None:
+                            source_image = get_one_face(fb)
+                            if source_image is not None:
+                                modules.globals.cached_source_bgr = fb.copy()
+
+                # Read latest detection results (brief lock to avoid blocking detection thread)
+                with detection_lock:
+                    cached_target_face = detection_result.get('target_face')
+                    cached_many_faces = detection_result.get('many_faces')
+
+                for frame_processor in frame_processors:
+                    if frame_processor.NAME == "DLC.FACE-ENHANCER":
+                        if modules.globals.fp_ui["face_enhancer"]:
+                            temp_frame = frame_processor.process_frame(None, temp_frame)
+                    elif frame_processor.NAME == "DLC.FACE-ENHANCER-GPEN256":
+                        if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
+                            temp_frame = frame_processor.process_frame(None, temp_frame)
+                    elif frame_processor.NAME == "DLC.FACE-ENHANCER-GPEN512":
+                        if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
+                            temp_frame = frame_processor.process_frame(None, temp_frame)
+                    elif frame_processor.NAME == "DLC.FACE-SWAPPER":
+                        # Use cached face positions from detection thread
+                        swapped_bboxes = []
+                        if modules.globals.many_faces and cached_many_faces:
+                            result = temp_frame.copy()
+                            for t_face in cached_many_faces:
+                                result = frame_processor.swap_face(source_image, t_face, result)
+                                if hasattr(t_face, 'bbox') and t_face.bbox is not None:
+                                    swapped_bboxes.append(t_face.bbox.astype(int))
+                            temp_frame = result
+                        elif cached_target_face is not None:
+                            temp_frame = frame_processor.swap_face(source_image, cached_target_face, temp_frame)
+                            if hasattr(cached_target_face, 'bbox') and cached_target_face.bbox is not None:
+                                swapped_bboxes.append(cached_target_face.bbox.astype(int))
+                        # Apply post-processing (sharpening, interpolation)
+                        temp_frame = frame_processor.apply_post_processing(temp_frame, swapped_bboxes)
+                        if getattr(
+                            modules.globals, "preserve_source_forehead_live", False
+                        ):
+                            src_bgr = getattr(modules.globals, "cached_source_bgr", None)
+                            if (
+                                src_bgr is not None
+                                and source_image is not None
+                                and not modules.globals.many_faces
+                                and cached_target_face is not None
+                            ):
+                                from modules.processors.frame.forehead_composite import (
+                                    composite_forehead_from_source,
+                                )
+
+                                temp_frame = composite_forehead_from_source(
+                                    src_bgr,
+                                    source_image,
+                                    cached_target_face,
+                                    temp_frame,
+                                )
+                    else:
+                        temp_frame = frame_processor.process_frame(source_image, temp_frame)
+            else:
+                modules.globals.target_path = None
+                for frame_processor in frame_processors:
+                    if frame_processor.NAME == "DLC.FACE-ENHANCER":
+                        if modules.globals.fp_ui["face_enhancer"]:
+                            temp_frame = frame_processor.process_frame_v2(temp_frame)
+                    elif frame_processor.NAME in ("DLC.FACE-ENHANCER-GPEN256", "DLC.FACE-ENHANCER-GPEN512"):
+                        fp_key = frame_processor.NAME.split(".")[-1].lower().replace("-", "_")
+                        if modules.globals.fp_ui.get(fp_key, False):
+                            temp_frame = frame_processor.process_frame_v2(temp_frame)
+                    else:
                         temp_frame = frame_processor.process_frame_v2(temp_frame)
-                elif frame_processor.NAME in ("DLC.FACE-ENHANCER-GPEN256", "DLC.FACE-ENHANCER-GPEN512"):
-                    fp_key = frame_processor.NAME.split(".")[-1].lower().replace("-", "_")
-                    if modules.globals.fp_ui.get(fp_key, False):
-                        temp_frame = frame_processor.process_frame_v2(temp_frame)
-                else:
-                    temp_frame = frame_processor.process_frame_v2(temp_frame)
+
+        except Exception as e:
+            traceback.print_exc()
+            now_err = time.time()
+            if now_err - last_live_error_log >= 5.0:
+                update_status(f"Live processing error (see console): {e}")
+                last_live_error_log = now_err
+            temp_frame = fallback_frame
 
         # Calculate and display FPS
         current_time = time.time()
@@ -1238,12 +1510,23 @@ def _processing_thread_func(capture_queue, processed_queue, stop_event,
 def create_webcam_preview(camera_index: int):
     global preview_label, PREVIEW
 
+    live_w, live_h = get_live_preview_dimensions()
     cap = VideoCapturer(camera_index)
-    if not cap.start(PREVIEW_DEFAULT_WIDTH, PREVIEW_DEFAULT_HEIGHT, 60):
+    fps = modules.globals.live_capture_fps
+    if fps is None:
+        fps = 60
+    prefer_mj = modules.globals.live_prefer_mjpeg
+    if not cap.start(live_w, live_h, fps, prefer_mjpeg=prefer_mj):
         update_status("Failed to start camera")
         return
 
-    preview_label.configure(width=PREVIEW_DEFAULT_WIDTH, height=PREVIEW_DEFAULT_HEIGHT)
+    disp_w = min(live_w, PREVIEW_MAX_WIDTH)
+    disp_h = min(live_h, PREVIEW_MAX_HEIGHT)
+    preview_label.configure(width=disp_w, height=disp_h)
+    try:
+        PREVIEW.geometry(f"{disp_w}x{disp_h}")
+    except Exception:
+        pass
     PREVIEW.deiconify()
 
     # Queues for decoupling capture from processing and processing from display.
@@ -1308,14 +1591,13 @@ def create_webcam_preview(camera_index: int):
             ROOT.after(16, _display_next_frame)
             return
 
-        if modules.globals.live_resizable:
-            temp_frame = fit_image_to_size(
-                temp_frame, PREVIEW.winfo_width(), PREVIEW.winfo_height()
-            )
-        else:
-            temp_frame = fit_image_to_size(
-                temp_frame, PREVIEW.winfo_width(), PREVIEW.winfo_height()
-            )
+        ROOT.update_idletasks()
+        pw = PREVIEW.winfo_width()
+        ph = PREVIEW.winfo_height()
+        if pw < 2 or ph < 2:
+            pw, ph = max(disp_w, 2), max(disp_h, 2)
+
+        temp_frame = fit_image_to_size(temp_frame, pw, ph)
 
         image = gpu_cvt_color(temp_frame, cv2.COLOR_BGR2RGB)
         image = Image.fromarray(image)
@@ -1323,6 +1605,8 @@ def create_webcam_preview(camera_index: int):
             image, (temp_frame.shape[1], temp_frame.shape[0]), Image.LANCZOS
         )
         image = ctk.CTkImage(image, size=image.size)
+        # Keep a strong ref so the PhotoImage is not GC'd mid-loop (blank/black label).
+        preview_label._live_preview_ctk_image = image
         preview_label.configure(image=image)
 
         ROOT.after(16, _display_next_frame)

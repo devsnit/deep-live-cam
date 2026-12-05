@@ -1,3 +1,4 @@
+import contextlib
 import glob
 import mimetypes
 import os
@@ -13,7 +14,113 @@ from tqdm import tqdm
 import modules.globals
 
 TEMP_FILE = "temp.mp4"
+
+
+def ort_inference_guard():
+    """DirectML EP is not safe for concurrent session.run from multiple threads (live preview crash)."""
+    if "DmlExecutionProvider" in modules.globals.execution_providers:
+        return modules.globals.ort_inference_lock
+    return contextlib.nullcontext()
 TEMP_DIRECTORY = "temp"
+
+
+def _cudnn_bin_cuda_version(dirname: str) -> tuple[int, int]:
+    """NVIDIA cuDNN installer layout: .../CUDNN/v9.x/bin/13.2/x64. Prefer higher CUDA version on PATH."""
+    parts = dirname.replace("\\", "/").rstrip("/").split("/")
+    try:
+        i = parts.index("x64")
+        if i > 0:
+            ver = parts[i - 1]
+            if ver.replace(".", "").isdigit():
+                seg = ver.split(".", 1)
+                major = int(seg[0])
+                minor = int(seg[1]) if len(seg) > 1 else 0
+                return (major, minor)
+    except (ValueError, IndexError):
+        pass
+    return (0, 0)
+
+
+def prepend_cuda_toolkit_bin_to_path() -> None:
+    """Prepends CUDA / cuDNN bin dirs so onnxruntime-gpu can load cublas/cudnn DLLs on Windows."""
+    if platform.system().lower() != "windows":
+        return
+    ordered: List[str] = []
+    extra_bin = os.environ.get("DEEP_LIVE_CAM_CUDA_BIN")
+    if extra_bin and os.path.isdir(extra_bin):
+        ordered.append(extra_bin.rstrip(os.sep))
+    cudnn_extra = os.environ.get("DEEP_LIVE_CAM_CUDNN_BIN")
+    if cudnn_extra and os.path.isdir(cudnn_extra):
+        ordered.insert(0, cudnn_extra.rstrip(os.sep))
+    _cublas_names = ("cublasLt64_12.dll", "cublasLt64_13.dll")
+
+    def _dir_has_cublas(d: str) -> bool:
+        return any(os.path.isfile(os.path.join(d, n)) for n in _cublas_names)
+
+    conda_prefix = os.environ.get("CONDA_PREFIX")
+    if conda_prefix:
+        conda_bin = os.path.join(conda_prefix, "Library", "bin")
+        conda_x64 = os.path.join(conda_bin, "x64")
+        for cand in (conda_bin, conda_x64):
+            if _dir_has_cublas(cand):
+                ordered.append(cand)
+                break
+    for env_key in ("CUDA_PATH", "CUDA_HOME"):
+        root = os.environ.get(env_key)
+        if root:
+            for parts in (("bin",), ("bin", "x64")):
+                b = os.path.join(root, *parts)
+                if _dir_has_cublas(b) and b not in ordered:
+                    ordered.append(b)
+    cublas_patterns = []
+    for dll in _cublas_names:
+        cublas_patterns.extend(
+            [
+                rf"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\{dll}",
+                rf"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\x64\{dll}",
+                rf"D:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\{dll}",
+                rf"D:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\x64\{dll}",
+                rf"E:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\{dll}",
+                rf"E:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\x64\{dll}",
+            ]
+        )
+    cuda_bins: List[str] = []
+    for pat in cublas_patterns:
+        cuda_bins.extend(glob.glob(pat))
+    for d in sorted({os.path.dirname(p) for p in cuda_bins}, reverse=True):
+        if d not in ordered:
+            ordered.append(d)
+    cudnn_patterns = [
+        r"C:\Program Files\NVIDIA\CUDNN\*\bin\cudnn*.dll",
+        r"C:\Program Files\NVIDIA\CUDNN\*\bin\*\x64\cudnn*.dll",
+        r"D:\Program Files\NVIDIA\CUDNN\*\bin\cudnn*.dll",
+        r"D:\Program Files\NVIDIA\CUDNN\*\bin\*\x64\cudnn*.dll",
+        r"E:\Program Files\NVIDIA\CUDNN\*\bin\cudnn*.dll",
+        r"E:\Program Files\NVIDIA\CUDNN\*\bin\*\x64\cudnn*.dll",
+        r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\cudnn64_9.dll",
+        r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\x64\cudnn64_9.dll",
+        r"D:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\cudnn64_9.dll",
+        r"D:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\x64\cudnn64_9.dll",
+        r"E:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\cudnn64_9.dll",
+        r"E:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*\bin\x64\cudnn64_9.dll",
+    ]
+    cudnn_bins: List[str] = []
+    for pat in cudnn_patterns:
+        cudnn_bins.extend(glob.glob(pat))
+    cudnn_dirs = sorted(
+        {os.path.dirname(d) for d in cudnn_bins},
+        key=_cudnn_bin_cuda_version,
+    )
+    for b in cudnn_dirs:
+        if b not in ordered:
+            ordered.insert(0, b)
+    if not ordered:
+        return
+    unique: List[str] = []
+    for x in ordered:
+        if x not in unique:
+            unique.append(x)
+    os.environ["PATH"] = os.pathsep.join(unique) + os.pathsep + os.environ.get("PATH", "")
 
 
 def run_ffmpeg(args: List[str]) -> bool:

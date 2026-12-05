@@ -28,26 +28,23 @@ from typing import Tuple, Optional
 CUDA_AVAILABLE: bool = False
 
 try:
-    # cv2.cuda.GpuMat is only present when OpenCV is compiled with CUDA
-    _test_mat = cv2.cuda.GpuMat()
-    # Verify we have the required filter / image-processing functions
-    _has_gauss = hasattr(cv2.cuda, "createGaussianFilter")
-    _has_resize = hasattr(cv2.cuda, "resize")
-    _has_cvt = hasattr(cv2.cuda, "cvtColor")
+    # Pip wheels (opencv-python) ship cv2.cuda.GpuMat but not cuda imgproc (resize, cvtColor,
+    # filters). Full CUDA image ops need a custom OpenCV build with CUDA — rare on Windows.
+    cv2.cuda.GpuMat()  # ensure cuda submodule loads
+    _has_gauss = callable(getattr(cv2.cuda, "createGaussianFilter", None))
+    _has_resize = callable(getattr(cv2.cuda, "resize", None))
+    _has_cvt = callable(getattr(cv2.cuda, "cvtColor", None))
     if _has_gauss and _has_resize and _has_cvt:
         CUDA_AVAILABLE = True
-        print("[gpu_processing] OpenCV CUDA support detected – GPU-accelerated processing enabled.")
+        print("[gpu_processing] OpenCV CUDA image pipeline detected — GPU blur/resize/color enabled.")
     else:
-        missing = []
-        if not _has_gauss:
-            missing.append("createGaussianFilter")
-        if not _has_resize:
-            missing.append("resize")
-        if not _has_cvt:
-            missing.append("cvtColor")
-        print(f"[gpu_processing] cv2.cuda.GpuMat exists but missing: {', '.join(missing)} – falling back to CPU.")
+        # Expected for standard pip installs; ONNX Runtime / InsightFace still use the GPU.
+        print(
+            "[gpu_processing] OpenCV pip build has no CUDA image ops (blur/resize/color on CPU). "
+            "This is normal — model inference still uses the GPU when you pass --execution-provider cuda."
+        )
 except Exception:
-    print("[gpu_processing] OpenCV CUDA not available – using CPU fallback for all operations.")
+    print("[gpu_processing] OpenCV CUDA not available — using CPU for image ops (models may still use GPU).")
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +201,11 @@ def gpu_resize(
 
     Parameters match ``cv2.resize(src, dsize, fx=fx, fy=fy, interpolation=...)``.
     """
+    if dsize is not None and len(dsize) >= 2:
+        dw, dh = int(dsize[0]), int(dsize[1])
+        if dw < 1 or dh < 1:
+            return src
+
     if CUDA_AVAILABLE:
         try:
             src_u8 = _ensure_uint8(src)

@@ -1,6 +1,6 @@
 import os
 import shutil
-from typing import Any
+from typing import Any, List, Optional, Tuple
 import insightface
 import threading
 
@@ -10,11 +10,48 @@ import modules.globals
 from tqdm import tqdm
 from modules.typing import Frame
 from modules.cluster_analysis import find_cluster_centroids, find_closest_centroid
-from modules.utilities import get_temp_directory_path, create_temp, extract_frames, clean_temp, get_temp_frame_paths
+from modules.ort_providers import configured_ort_provider_list
+from modules.utilities import (
+    get_temp_directory_path,
+    create_temp,
+    extract_frames,
+    clean_temp,
+    get_temp_frame_paths,
+    ort_inference_guard,
+)
 from pathlib import Path
+
+from insightface.app.common import Face as InsightFaceFace
+
+# Keys not copied onto blended source Face — normed_embedding is a Face @property from embedding.
+_FACE_CLONE_SKIP_KEYS = frozenset({"normed_embedding", "embedding"})
+# Blend: weight photos by det_score; mix mean with best shot for sharper identity.
+_BLEND_BETA_MEAN = 0.78  # higher = more stable multi-photo average
 
 FACE_ANALYSER = None
 FACE_ANALYSER_LOCK = threading.Lock()
+
+LIVE_FACE_ANALYSER = None
+LIVE_FACE_DET_SIZE_KEY: int | None = None
+
+
+def _face_analyser_for_live_preview() -> Any:
+    """Use a smaller det_size for webcam preview when configured; otherwise the main analyser."""
+    det = getattr(modules.globals, "live_face_det_size", None)
+    if det is None or det >= 640:
+        return get_face_analyser()
+    global LIVE_FACE_ANALYSER, LIVE_FACE_DET_SIZE_KEY
+    with FACE_ANALYSER_LOCK:
+        if LIVE_FACE_ANALYSER is not None and LIVE_FACE_DET_SIZE_KEY == det:
+            return LIVE_FACE_ANALYSER
+        LIVE_FACE_ANALYSER = insightface.app.FaceAnalysis(
+            name="buffalo_l",
+            providers=configured_ort_provider_list(),
+            allowed_modules=["detection", "recognition", "landmark_2d_106"],
+        )
+        LIVE_FACE_ANALYSER.prepare(ctx_id=0, det_size=(det, det))
+        LIVE_FACE_DET_SIZE_KEY = det
+        return LIVE_FACE_ANALYSER
 
 
 def get_face_analyser() -> Any:
@@ -27,7 +64,7 @@ def get_face_analyser() -> Any:
             if FACE_ANALYSER is None:
                 FACE_ANALYSER = insightface.app.FaceAnalysis(
                     name='buffalo_l',
-                    providers=modules.globals.execution_providers,
+                    providers=configured_ort_provider_list(),
                     allowed_modules=['detection', 'recognition', 'landmark_2d_106']
                 )
                 FACE_ANALYSER.prepare(ctx_id=0, det_size=(640, 640))
@@ -35,7 +72,8 @@ def get_face_analyser() -> Any:
 
 
 def get_one_face(frame: Frame) -> Any:
-    face = get_face_analyser().get(frame)
+    with ort_inference_guard():
+        face = get_face_analyser().get(frame)
     try:
         return min(face, key=lambda x: x.bbox[0])
     except ValueError:
@@ -44,9 +82,156 @@ def get_one_face(frame: Frame) -> Any:
 
 def get_many_faces(frame: Frame) -> Any:
     try:
-        return get_face_analyser().get(frame)
+        with ort_inference_guard():
+            return get_face_analyser().get(frame)
     except IndexError:
         return None
+
+
+def get_one_face_live(frame: Frame) -> Any:
+    """Face detection for live webcam thread only (may use faster/smaller det_size)."""
+    with ort_inference_guard():
+        face = _face_analyser_for_live_preview().get(frame)
+    try:
+        return min(face, key=lambda x: x.bbox[0])
+    except ValueError:
+        return None
+
+
+def get_many_faces_live(frame: Frame) -> Any:
+    try:
+        with ort_inference_guard():
+            return _face_analyser_for_live_preview().get(frame)
+    except IndexError:
+        return None
+
+
+def effective_source_paths() -> List[str]:
+    """Resolved list of source image paths (multi-source or single source_path)."""
+    raw = getattr(modules.globals, "source_paths", None) or []
+    paths = [p for p in raw if p and isinstance(p, str) and os.path.isfile(p)]
+    if paths:
+        return paths
+    sp = modules.globals.source_path
+    if sp and isinstance(sp, str) and os.path.isfile(sp):
+        return [sp]
+    return []
+
+
+def source_paths_fingerprint() -> tuple:
+    return tuple(effective_source_paths())
+
+
+def _clone_face_replace_embedding(template: Any, embedding: np.ndarray) -> Any:
+    """InsightFace Face subclasses dict but breaks copy.copy (TypeError on __setstate__).
+
+    Skip derived/stale keys; set only ``embedding`` (L2-normalized) so ``normed_embedding``
+    @property matches. Nested plain dicts are skipped to avoid Face.__setattr__ wrapping bugs.
+    """
+    data: dict = {}
+    for k, v in template.items():
+        if k in _FACE_CLONE_SKIP_KEYS:
+            continue
+        if isinstance(v, dict) and not isinstance(v, InsightFaceFace):
+            continue
+        if isinstance(v, list) and v and isinstance(v[0], dict):
+            continue
+        if isinstance(v, np.ndarray):
+            data[k] = v.copy()
+        else:
+            data[k] = v
+    out = InsightFaceFace(data)
+    emb = np.asarray(embedding, dtype=np.float32)
+    out.embedding = emb
+    return out
+
+
+def build_blended_source_face_and_texture(
+    image_paths: List[str],
+) -> Tuple[Optional[Any], Optional[np.ndarray]]:
+    """Return (blended_or_single_face, BGR of best-det photo for texture overlay)."""
+    image_paths = [p for p in image_paths if p and os.path.isfile(p)]
+    if not image_paths:
+        return None, None
+    entries: list[tuple[str, np.ndarray, Any]] = []
+    for p in image_paths:
+        img = cv2.imread(p)
+        if img is None:
+            print(f"[face_analyser] Could not read source image: {p}")
+            continue
+        f = get_one_face(img)
+        if f is None:
+            print(f"[face_analyser] No face in source image, skipping: {p}")
+            continue
+        if f.normed_embedding is None:
+            continue
+        entries.append((p, img, f))
+    if not entries:
+        return None, None
+    if len(entries) == 1:
+        _p, img, f = entries[0]
+        return f, img.copy()
+    faces = [e[2] for e in entries]
+    best_entry = max(
+        entries,
+        key=lambda e: float(e[2].det_score)
+        if getattr(e[2], "det_score", None) is not None
+        else 0.0,
+    )
+    best = best_entry[2]
+    best_bgr = best_entry[1].copy()
+    best_normed = best.normed_embedding.astype(np.float32)
+    weights = []
+    for f in faces:
+        ds = getattr(f, "det_score", None)
+        w = float(ds) if ds is not None else 1.0
+        weights.append(max(w, 0.01))
+    w_sum = float(sum(weights))
+    w_arr = np.array([w / w_sum for w in weights], dtype=np.float32)
+    embs = np.stack([f.normed_embedding.astype(np.float32) for f in faces], axis=0)
+    combined = np.tensordot(w_arr, embs, axes=(0, 0))
+    n = float(np.linalg.norm(combined))
+    if n < 1e-8:
+        return best, best_bgr
+    mean_unit = (combined / n).astype(np.float32)
+    beta = float(_BLEND_BETA_MEAN)
+    mixed = beta * mean_unit + (1.0 - beta) * best_normed
+    n2 = float(np.linalg.norm(mixed))
+    if n2 < 1e-8:
+        return best, best_bgr
+    combined = (mixed / n2).astype(np.float32)
+    return _clone_face_replace_embedding(best, combined), best_bgr
+
+
+def build_blended_source_face(image_paths: List[str]) -> Any:
+    """Weighted mean of normed ArcFace embeddings; template geometry from best face."""
+    face, _ = build_blended_source_face_and_texture(image_paths)
+    return face
+
+
+def load_source_face_for_simple_mode() -> Any:
+    """One face from a single image, or blended identity from multiple images.
+
+    Sets ``modules.globals.cached_source_bgr`` to the BGR image whose landmarks
+    match ``source_face`` (single file or best-det file when multi-source).
+    """
+    paths = effective_source_paths()
+    modules.globals.cached_source_bgr = None
+    if not paths:
+        return None
+    if len(paths) == 1:
+        img = cv2.imread(paths[0])
+        if img is None:
+            return None
+        f = get_one_face(img)
+        if f is not None:
+            modules.globals.cached_source_bgr = img.copy()
+        return f
+    face, bgr = build_blended_source_face_and_texture(paths)
+    if bgr is not None:
+        modules.globals.cached_source_bgr = bgr
+    return face
+
 
 def has_valid_map() -> bool:
     for map in modules.globals.source_target_map:

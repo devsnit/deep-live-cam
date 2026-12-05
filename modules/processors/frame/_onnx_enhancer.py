@@ -14,6 +14,8 @@ import numpy as np
 import onnxruntime
 
 import modules.globals
+from modules.processors.frame.face_masking import apply_color_transfer
+from modules.gpu_processing import gpu_gaussian_blur
 
 IS_APPLE_SILICON = platform.system() == "Darwin" and platform.machine() == "arm64"
 
@@ -100,6 +102,120 @@ def _get_face_affine(face: Any, input_size: int):
     return M, inv_M
 
 
+def _transform_points(pts: np.ndarray, M: np.ndarray) -> np.ndarray:
+    """Apply a 2x3 affine matrix M to Nx2 landmark points."""
+    pts = np.asarray(pts, dtype=np.float32).reshape(-1, 2)
+    ones = np.ones((pts.shape[0], 1), dtype=np.float32)
+    return (np.hstack([pts, ones]) @ M.T).astype(np.float32)
+
+
+def _rect_feather_mask(input_size: int) -> np.ndarray:
+    """Rectangular feathered mask in aligned space — the legacy fallback."""
+    mask = np.ones((input_size, input_size), dtype=np.float32)
+    border = max(1, input_size // 16)
+    ramp_up = np.linspace(0.0, 1.0, border, dtype=np.float32)
+    ramp_down = np.linspace(1.0, 0.0, border, dtype=np.float32)
+    mask[:border, :] = ramp_up[:, None]
+    mask[-border:, :] = ramp_down[:, None]
+    mask[:, :border] = np.minimum(mask[:, :border], ramp_up[None, :])
+    mask[:, -border:] = np.minimum(mask[:, -border:], ramp_down[None, :])
+    return mask
+
+
+def _face_shape_mask_aligned(face: Any, M: np.ndarray, input_size: int) -> np.ndarray | None:
+    """Face-shaped convex hull mask in aligned space (needs landmark_2d_106)."""
+    lm = getattr(face, "landmark_2d_106", None)
+    if lm is None:
+        return None
+    # face outline landmarks 0..32
+    outline = _transform_points(lm[0:33], M)
+    hull = cv2.convexHull(outline.astype(np.int32))
+    mask = np.zeros((input_size, input_size), dtype=np.uint8)
+    cv2.fillConvexPoly(mask, hull, 255)
+    # Feather ~4% of the face size
+    k = max(3, (input_size // 25) | 1)  # odd kernel
+    mask = gpu_gaussian_blur(mask, (k, k), k / 3.0)
+    return mask.astype(np.float32) / 255.0
+
+
+def _mouth_mask_aligned(face: Any, M: np.ndarray, input_size: int) -> np.ndarray | None:
+    """Feathered mouth polygon (landmarks 52..71) in aligned space."""
+    lm = getattr(face, "landmark_2d_106", None)
+    if lm is None or lm.shape[0] < 72:
+        return None
+    mouth = _transform_points(lm[52:72], M)
+    # Slight outward expansion so the whole lip line is covered
+    center = mouth.mean(axis=0)
+    mouth_exp = (center + (mouth - center) * 1.15).astype(np.int32)
+    mask = np.zeros((input_size, input_size), dtype=np.uint8)
+    cv2.fillPoly(mask, [mouth_exp], 255)
+    k = max(5, (input_size // 30) | 1)
+    mask = gpu_gaussian_blur(mask, (k, k), k / 3.0)
+    return mask.astype(np.float32) / 255.0
+
+
+def blend_enhanced_into_frame(
+    orig_frame: np.ndarray,
+    face: Any,
+    aligned_enhanced: np.ndarray,
+    aligned_original: np.ndarray,
+    inv_M: np.ndarray,
+    M: np.ndarray,
+    input_size: int,
+) -> np.ndarray:
+    """Paste an aligned, enhanced face back onto the original frame.
+
+    Applies user-controlled quality options from modules.globals:
+      * enhancer_color_match       — LAB-space tone match to original
+      * enhancer_strength          — blend enhanced with original aligned face
+      * enhancer_face_shape_mask   — face-shaped mask instead of rectangle
+      * enhancer_preserve_mouth    — keep original mouth region (fixes teeth)
+    """
+    # 1) Color-match enhanced to original aligned face (tone/lighting)
+    if getattr(modules.globals, "enhancer_color_match", True):
+        try:
+            aligned_enhanced = apply_color_transfer(aligned_enhanced, aligned_original)
+        except Exception:
+            pass
+
+    # 2) Strength blend in aligned space (dial back "plastic" look)
+    strength = float(np.clip(getattr(modules.globals, "enhancer_strength", 1.0), 0.0, 1.0))
+    if strength < 0.999:
+        aligned_enhanced = cv2.addWeighted(
+            aligned_enhanced, strength, aligned_original, 1.0 - strength, 0.0
+        )
+
+    # 3) Build the aligned-space alpha mask
+    face_mask = None
+    if getattr(modules.globals, "enhancer_face_shape_mask", True):
+        face_mask = _face_shape_mask_aligned(face, M, input_size)
+    if face_mask is None:
+        face_mask = _rect_feather_mask(input_size)
+
+    # 4) Mouth preservation — subtract mouth region from mask so original teeth show
+    preserve = float(np.clip(getattr(modules.globals, "enhancer_preserve_mouth", 0.0), 0.0, 1.0))
+    if preserve > 0.001:
+        mouth_mask = _mouth_mask_aligned(face, M, input_size)
+        if mouth_mask is not None:
+            face_mask = face_mask * (1.0 - mouth_mask * preserve)
+
+    # 5) Inverse warp back to frame space
+    h, w = orig_frame.shape[:2]
+    warped_enhanced = cv2.warpAffine(
+        aligned_enhanced, inv_M, (w, h),
+        flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0),
+    )
+    warped_mask = cv2.warpAffine(
+        face_mask, inv_M, (w, h),
+        flags=cv2.INTER_LINEAR, borderValue=0,
+    )
+    warped_mask = np.clip(warped_mask, 0.0, 1.0)[:, :, np.newaxis]
+
+    result = (warped_enhanced.astype(np.float32) * warped_mask +
+              orig_frame.astype(np.float32) * (1.0 - warped_mask))
+    return np.clip(result, 0, 255).astype(np.uint8)
+
+
 def enhance_face_onnx(
     frame: np.ndarray,
     face: Any,
@@ -121,25 +237,6 @@ def enhance_face_onnx(
         output = session.run(None, {session.get_inputs()[0].name: blob})[0]
     enhanced = postprocess_face(output)
 
-    # Create mask for blending (feathered edges)
-    mask = np.ones((input_size, input_size), dtype=np.float32)
-    border = max(1, input_size // 16)
-    mask[:border, :] = np.linspace(0, 1, border)[:, np.newaxis]
-    mask[-border:, :] = np.linspace(1, 0, border)[:, np.newaxis]
-    mask[:, :border] = np.minimum(mask[:, :border], np.linspace(0, 1, border)[np.newaxis, :])
-    mask[:, -border:] = np.minimum(mask[:, -border:], np.linspace(1, 0, border)[np.newaxis, :])
-
-    h, w = frame.shape[:2]
-    warped_enhanced = cv2.warpAffine(
-        enhanced, inv_M, (w, h),
-        flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0),
+    return blend_enhanced_into_frame(
+        frame, face, enhanced, face_crop, inv_M, M, input_size
     )
-    warped_mask = cv2.warpAffine(
-        mask, inv_M, (w, h),
-        flags=cv2.INTER_LINEAR, borderValue=0,
-    )
-
-    mask_3ch = warped_mask[:, :, np.newaxis]
-    result = (warped_enhanced.astype(np.float32) * mask_3ch +
-              frame.astype(np.float32) * (1.0 - mask_3ch))
-    return np.clip(result, 0, 255).astype(np.uint8)

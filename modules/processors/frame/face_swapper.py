@@ -7,14 +7,22 @@ import platform
 import modules.globals
 import modules.processors.frame.core
 from modules.core import update_status
-from modules.face_analyser import get_one_face, get_many_faces, default_source_face
+from modules.face_analyser import (
+    get_one_face,
+    get_many_faces,
+    default_source_face,
+    load_source_face_for_simple_mode,
+    effective_source_paths,
+)
 from modules.typing import Face, Frame
 from modules.utilities import (
     conditional_download,
     is_image,
     is_video,
+    ort_inference_guard,
 )
 from modules.cluster_analysis import find_closest_centroid
+from modules.ort_providers import configured_ort_provider_list
 from modules.gpu_processing import gpu_gaussian_blur, gpu_sharpen, gpu_add_weighted, gpu_resize, gpu_cvt_color
 import os
 from collections import deque
@@ -91,31 +99,56 @@ def get_face_swapper() -> Any:
             model_path = os.path.join(models_dir, model_name)
             update_status(f"Loading face swapper model from: {model_path}", NAME)
             try:
-                # Optimized provider configuration for Apple Silicon
                 providers_config = []
-                for p in modules.globals.execution_providers:
-                    if p == "CoreMLExecutionProvider" and IS_APPLE_SILICON:
-                        # Enhanced CoreML configuration for M1-M5
+                for entry in configured_ort_provider_list():
+                    name = entry[0] if isinstance(entry, tuple) else entry
+                    if name == "CoreMLExecutionProvider" and IS_APPLE_SILICON:
                         providers_config.append((
                             "CoreMLExecutionProvider",
                             {
                                 "ModelFormat": "MLProgram",
-                                "MLComputeUnits": "ALL",  # Use Neural Engine + GPU + CPU
+                                "MLComputeUnits": "ALL",
                                 "SpecializationStrategy": "FastPrediction",
                                 "AllowLowPrecisionAccumulationOnGPU": 1,
                                 "EnableOnSubgraphs": 1,
                                 "RequireStaticShapes": 0,
-                                "MaximumCacheSize": 1024 * 1024 * 512,  # 512MB cache
-                            }
+                                "MaximumCacheSize": 1024 * 1024 * 512,
+                            },
                         ))
                     else:
-                        providers_config.append(p)
+                        providers_config.append(entry)
                 
                 FACE_SWAPPER = insightface.model_zoo.get_model(
                     model_path,
                     providers=providers_config,
                 )
-                update_status("Face swapper model loaded successfully.", NAME)
+                active = FACE_SWAPPER.session.get_providers()
+                wanted_gpu = any(
+                    p in modules.globals.execution_providers
+                    for p in (
+                        "CUDAExecutionProvider",
+                        "TensorrtExecutionProvider",
+                    )
+                )
+                if wanted_gpu and not any(
+                    p in active
+                    for p in (
+                        "CUDAExecutionProvider",
+                        "TensorrtExecutionProvider",
+                    )
+                ):
+                    update_status(
+                        "WARNING: GPU was requested but ONNX Runtime fell back to CPU (very slow live FPS). "
+                        "Install CUDA 12.x Toolkit + cuDNN 9 and ensure bin folders are on PATH "
+                        "(see https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html ), "
+                        f"or try: pip install onnxruntime-directml and run with --execution-provider directml. "
+                        f"Active providers: {active}",
+                        NAME,
+                    )
+                else:
+                    update_status(
+                        f"Face swapper loaded. ONNX providers: {active}", NAME
+                    )
             except Exception as e:
                 update_status(f"Error loading face swapper model: {e}", NAME)
                 FACE_SWAPPER = None
@@ -147,15 +180,32 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
     if temp_frame.dtype != np.uint8:
         temp_frame = np.clip(temp_frame, 0, 255).astype(np.uint8)
 
+    # Guard: invalid latent (NaN/Inf/zero) yields black or garbage from ONNX
+    try:
+        ne = np.asarray(source_face.normed_embedding, dtype=np.float64).reshape((1, -1))
+    except Exception:
+        return temp_frame
+    if not np.isfinite(ne).all():
+        print(f"{NAME}: Source normed_embedding is not finite; skipping swap.")
+        return temp_frame
+    emap = getattr(face_swapper, "emap", None)
+    if emap is not None:
+        latent = np.dot(ne, emap)
+        ln = float(np.linalg.norm(latent))
+        if not np.isfinite(latent).all() or ln < 1e-12:
+            print(f"{NAME}: Invalid swap latent after emap projection; skipping swap.")
+            return temp_frame
+
     # Apply the face swap with optimized memory handling
     try:
         # Ensure contiguous memory layout for better performance on all platforms
         if not temp_frame.flags['C_CONTIGUOUS']:
             temp_frame = np.ascontiguousarray(temp_frame)
         
-        swapped_frame_raw = face_swapper.get(
-            temp_frame, target_face, source_face, paste_back=True
-        )
+        with ort_inference_guard():
+            swapped_frame_raw = face_swapper.get(
+                temp_frame, target_face, source_face, paste_back=True
+            )
 
         # --- START: CRITICAL FIX FOR ORT 1.17 ---
         # Check the output type and range from the model
@@ -548,29 +598,25 @@ def process_frames(
 
     # --- Pre-load source face only if needed (Simple Mode: map_faces=False) ---
     if not use_v2:
-        if not source_path or not os.path.exists(source_path):
-            update_status(f"Error: Source path invalid or not provided for simple mode: {source_path}", NAME)
-            # Log the error but allow proceeding; subsequent check will stop processing.
-        else:
-            try:
+        try:
+            source_face = load_source_face_for_simple_mode()
+            if source_face is None and source_path and os.path.isfile(source_path):
                 source_img = cv2.imread(source_path)
-                if source_img is None:
-                    # Specific error for file reading failure
-                    update_status(f"Error reading source image file {source_path}. Please check the path and file integrity.", NAME)
-                else:
+                if source_img is not None:
                     source_face = get_one_face(source_img)
-                    if source_face is None:
-                        # Specific message for no face detected after successful read
-                        update_status(f"Warning: Successfully read source image {source_path}, but no face was detected. Swaps will be skipped.", NAME)
-                    # Free memory immediately after extracting face
                     del source_img
-            except Exception as e:
-                # Print the specific exception caught
-                import traceback
-                print(f"{NAME}: Caught exception during source image processing for {source_path}:")
-                traceback.print_exc() # Print the full traceback
-                update_status(f"Error during source image reading or analysis {source_path}: {e}", NAME)
-                # Log general exception during the process
+            if source_face is None:
+                paths = effective_source_paths() or ([source_path] if source_path else [])
+                update_status(
+                    f"Warning: No face detected in source image(s): {paths}. Swaps will be skipped.",
+                    NAME,
+                )
+        except Exception as e:
+            import traceback
+
+            print(f"{NAME}: Caught exception during source face loading:")
+            traceback.print_exc()
+            update_status(f"Error loading source face(s): {e}", NAME)
 
     total_frames = len(temp_frame_paths)
     # update_status(f"Processing {total_frames} frames. Use V2 (map_faces): {use_v2}", NAME) # Optional Debug
@@ -678,17 +724,20 @@ def process_image(source_path: str, target_path: str, output_path: str) -> None:
 
         else: # Simple mode
             try:
-                source_img = cv2.imread(source_path)
-                if source_img is None:
-                    update_status(f"Error: Could not read source image: {source_path}", NAME)
-                    return
-                source_face = get_one_face(source_img)
+                source_face = load_source_face_for_simple_mode()
+                if source_face is None and source_path and os.path.isfile(source_path):
+                    source_img = cv2.imread(source_path)
+                    if source_img is not None:
+                        source_face = get_one_face(source_img)
                 if not source_face:
-                    update_status(f"Error: No face found in source image: {source_path}", NAME)
+                    update_status(
+                        f"Error: No face found in source image(s): {effective_source_paths() or [source_path]}",
+                        NAME,
+                    )
                     return
             except Exception as src_e:
-                 update_status(f"Error reading or analyzing source image {source_path}: {src_e}", NAME)
-                 return
+                update_status(f"Error reading or analyzing source image(s): {src_e}", NAME)
+                return
 
             result = process_frame(source_face, target_frame)
 

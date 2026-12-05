@@ -1,8 +1,33 @@
 import os
 import sys
-# single thread doubles cuda performance - needs to be set before torch import
-if any(arg.startswith('--execution-provider') for arg in sys.argv):
-    os.environ['OMP_NUM_THREADS'] = '1'
+
+
+def _configure_openmp_from_argv() -> None:
+    """OMP_NUM_THREADS=1 can help pure CPU ORT in some setups, but when using a GPU EP it
+    cripples InsightFace/OpenCV/Numpy CPU work and often yields sub-1 FPS live preview.
+    Only force 1 thread when all requested providers are CPU."""
+    if "--execution-provider" not in sys.argv:
+        return
+    idx = sys.argv.index("--execution-provider")
+    providers: list[str] = []
+    i = idx + 1
+    while i < len(sys.argv):
+        tok = sys.argv[i]
+        if tok.startswith("-"):
+            break
+        providers.append(tok.lower())
+        i += 1
+    if not providers:
+        return
+    only_cpu = all(p == "cpu" for p in providers)
+    if only_cpu:
+        os.environ["OMP_NUM_THREADS"] = "1"
+    else:
+        os.environ.pop("OMP_NUM_THREADS", None)
+
+
+# Must run before numpy/torch/onnx import side effects
+_configure_openmp_from_argv()
 # reduce tensorflow log level
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
 import warnings
@@ -23,7 +48,21 @@ import modules.globals
 import modules.metadata
 import modules.ui as ui
 from modules.processors.frame.core import get_frame_processors_modules
-from modules.utilities import has_image_extension, is_image, is_video, detect_fps, create_video, extract_frames, get_temp_frame_paths, restore_audio, create_temp, move_temp, clean_temp, normalize_output_path
+from modules.utilities import (
+    has_image_extension,
+    is_image,
+    is_video,
+    detect_fps,
+    create_video,
+    extract_frames,
+    get_temp_frame_paths,
+    restore_audio,
+    create_temp,
+    move_temp,
+    clean_temp,
+    normalize_output_path,
+    prepend_cuda_toolkit_bin_to_path,
+)
 
 if HAS_TORCH and 'ROCMExecutionProvider' in modules.globals.execution_providers:
     del torch
@@ -36,7 +75,15 @@ if HAS_TORCH:
 def parse_args() -> None:
     signal.signal(signal.SIGINT, lambda signal_number, frame: destroy())
     program = argparse.ArgumentParser()
-    program.add_argument('-s', '--source', help='select an source image', dest='source_path')
+    program.add_argument(
+        '-s',
+        '--source',
+        action='append',
+        dest='source_path_items',
+        default=None,
+        metavar='PATH',
+        help='source face image (repeat -s for multiple; same person, embeddings averaged)',
+    )
     program.add_argument('-t', '--target', help='select an target image or video', dest='target_path')
     program.add_argument('-o', '--output', help='select output file or directory', dest='output_path')
     program.add_argument('--frame-processor', help='pipeline of frame processors', dest='frame_processor', default=['face_swapper'], choices=['face_swapper', 'face_enhancer', 'face_enhancer_gpen256', 'face_enhancer_gpen512'], nargs='+')
@@ -52,6 +99,15 @@ def parse_args() -> None:
     program.add_argument('-l', '--lang', help='Ui language', default="en")
     program.add_argument('--live-mirror', help='The live camera display as you see it in the front-facing camera frame', dest='live_mirror', action='store_true', default=False)
     program.add_argument('--live-resizable', help='The live camera frame is resizable', dest='live_resizable', action='store_true', default=False)
+    program.add_argument('--live-width', help='Webcam capture width for live preview (lower = faster, e.g. 640)', dest='live_width', type=int, default=None, metavar='PX')
+    program.add_argument('--live-height', help='Webcam capture height for live preview (lower = faster, e.g. 360)', dest='live_height', type=int, default=None, metavar='PX')
+    program.add_argument('--live-detection-interval', help='Min seconds between face detections in live mode (e.g. 0.03 ≈ 33/s). Reduces GPU load.', dest='live_detection_interval', type=float, default=None, metavar='SEC')
+    program.add_argument('--live-face-det-size', help='InsightFace det_size for live preview only (320 fast, 416 balanced, 640 default). Uses extra VRAM if not 640.', dest='live_face_det_size', type=int, default=None, metavar='PX')
+    program.add_argument('--live-fast', help='Preset: 640x360 webcam + capped detection rate (add --live-face-det-size 320 for extra speed, uses more VRAM)', dest='live_fast', action='store_true', default=False)
+    program.add_argument('--live-4k', help='Preset: 3840x2160 @ 30fps + MJPEG (USB 4K webcams e.g. Insta360 Link 2)', dest='live_4k', action='store_true', default=False)
+    program.add_argument('--live-fps', help='Webcam capture FPS for live mode (default 60, or 30 with --live-4k)', dest='live_fps', type=int, default=None, metavar='FPS')
+    program.add_argument('--live-mjpeg', help='Set MJPEG fourcc before resolution (use with high-res USB cameras)', dest='live_mjpeg', action='store_true', default=False)
+    program.add_argument('--live-process-max-side', help='Downscale live frames so max(width,height) <= this for detection+swap (e.g. 1280). Essential at 4K for FPS.', dest='live_process_max_side', type=int, default=None, metavar='PX')
     program.add_argument('--max-memory', help='maximum amount of RAM in GB', dest='max_memory', type=int, default=suggest_max_memory())
     program.add_argument('--execution-provider', help='execution provider', dest='execution_provider', default=['cpu'], choices=suggest_execution_providers(), nargs='+')
     program.add_argument('--execution-threads', help='number of execution threads', dest='execution_threads', type=int, default=suggest_execution_threads())
@@ -65,11 +121,21 @@ def parse_args() -> None:
 
     args = program.parse_args()
 
-    modules.globals.source_path = args.source_path
+    items = args.source_path_items
+    if items:
+        modules.globals.source_paths = list(items)
+        modules.globals.source_path = items[0]
+    else:
+        modules.globals.source_paths = []
+        modules.globals.source_path = None
     modules.globals.target_path = args.target_path
-    modules.globals.output_path = normalize_output_path(modules.globals.source_path, modules.globals.target_path, args.output_path)
+    modules.globals.output_path = normalize_output_path(
+        modules.globals.source_path, modules.globals.target_path, args.output_path
+    )
     modules.globals.frame_processors = args.frame_processor
-    modules.globals.headless = args.source_path or args.target_path or args.output_path
+    modules.globals.headless = bool(
+        modules.globals.source_path or args.target_path or args.output_path
+    )
     modules.globals.keep_fps = args.keep_fps
     modules.globals.keep_audio = args.keep_audio
     modules.globals.keep_frames = args.keep_frames
@@ -81,6 +147,37 @@ def parse_args() -> None:
     modules.globals.video_quality = args.video_quality
     modules.globals.live_mirror = args.live_mirror
     modules.globals.live_resizable = args.live_resizable
+    if args.live_fast:
+        modules.globals.live_capture_width = 640
+        modules.globals.live_capture_height = 360
+        modules.globals.live_detection_min_interval = 0.03
+    if args.live_4k:
+        modules.globals.live_capture_width = 3840
+        modules.globals.live_capture_height = 2160
+        modules.globals.live_capture_fps = 30
+        modules.globals.live_prefer_mjpeg = True
+        modules.globals.live_detection_min_interval = max(
+            modules.globals.live_detection_min_interval, 0.05
+        )
+        # 4K swap + 640 det on full frame is ~1 FPS; process at <=1280px long side on GPU instead.
+        if args.live_process_max_side is None:
+            modules.globals.live_process_max_side = 1280
+        if args.live_face_det_size is None:
+            modules.globals.live_face_det_size = 320
+    if args.live_mjpeg:
+        modules.globals.live_prefer_mjpeg = True
+    if args.live_fps is not None:
+        modules.globals.live_capture_fps = args.live_fps
+    if args.live_width is not None:
+        modules.globals.live_capture_width = args.live_width
+    if args.live_height is not None:
+        modules.globals.live_capture_height = args.live_height
+    if args.live_detection_interval is not None:
+        modules.globals.live_detection_min_interval = args.live_detection_interval
+    if args.live_face_det_size is not None:
+        modules.globals.live_face_det_size = args.live_face_det_size
+    if args.live_process_max_side is not None:
+        modules.globals.live_process_max_side = args.live_process_max_side
     modules.globals.max_memory = args.max_memory
     modules.globals.execution_providers = decode_execution_providers(args.execution_provider)
     modules.globals.execution_threads = args.execution_threads
@@ -94,7 +191,10 @@ def parse_args() -> None:
     if args.source_path_deprecated:
         print('\033[33mArgument -f and --face are deprecated. Use -s and --source instead.\033[0m')
         modules.globals.source_path = args.source_path_deprecated
-        modules.globals.output_path = normalize_output_path(args.source_path_deprecated, modules.globals.target_path, args.output_path)
+        modules.globals.source_paths = [args.source_path_deprecated]
+        modules.globals.output_path = normalize_output_path(
+            args.source_path_deprecated, modules.globals.target_path, args.output_path
+        )
     if args.cpu_cores_deprecated:
         print('\033[33mArgument --cpu-cores is deprecated. Use --execution-threads instead.\033[0m')
         modules.globals.execution_threads = args.cpu_cores_deprecated
@@ -286,6 +386,11 @@ def destroy(to_quit=True) -> None:
 
 def run() -> None:
     parse_args()
+    if any(
+        p in modules.globals.execution_providers
+        for p in ("CUDAExecutionProvider", "TensorrtExecutionProvider")
+    ):
+        prepend_cuda_toolkit_bin_to_path()
     if not pre_check():
         return
     for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):

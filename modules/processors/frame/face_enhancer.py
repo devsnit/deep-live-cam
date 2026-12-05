@@ -18,6 +18,7 @@ from modules.utilities import (
     is_image,
     is_video,
 )
+from modules.processors.frame._onnx_enhancer import blend_enhanced_into_frame
 
 FACE_ENHANCER = None
 THREAD_SEMAPHORE = threading.Semaphore()
@@ -158,62 +159,6 @@ def _align_face(
     return aligned_face, affine_matrix
 
 
-def _paste_back(
-    frame: Frame,
-    enhanced_face: np.ndarray,
-    affine_matrix: np.ndarray,
-    output_size: int,
-) -> Frame:
-    """
-    Paste an enhanced (aligned) face back onto the original frame using the
-    inverse affine transform with feathered-edge blending.
-    """
-    h, w = frame.shape[:2]
-
-    # Inverse the affine warp
-    inv_matrix = cv2.invertAffineTransform(affine_matrix)
-    inv_restored = cv2.warpAffine(
-        enhanced_face,
-        inv_matrix,
-        (w, h),
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(0, 0, 0),
-    )
-
-    # Build a soft feathered mask in aligned space for edge blending
-    face_mask = np.ones((output_size, output_size), dtype=np.float32)
-
-    # Feather the border (5 % of the size on each edge)
-    border = max(1, int(output_size * 0.05))
-    ramp_up = np.linspace(0.0, 1.0, border, dtype=np.float32)
-    ramp_down = np.linspace(1.0, 0.0, border, dtype=np.float32)
-
-    # Top / bottom rows
-    face_mask[:border, :] *= ramp_up[:, None]
-    face_mask[-border:, :] *= ramp_down[:, None]
-    # Left / right columns
-    face_mask[:, :border] *= ramp_up[None, :]
-    face_mask[:, -border:] *= ramp_down[None, :]
-
-    # Expand to 3-channel
-    face_mask_3c = np.stack([face_mask] * 3, axis=-1)
-
-    # Warp mask back to original frame space
-    inv_mask = cv2.warpAffine(
-        face_mask_3c,
-        inv_matrix,
-        (w, h),
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(0, 0, 0),
-    )
-    inv_mask = np.clip(inv_mask, 0.0, 1.0)
-
-    # Alpha-blend
-    result = (
-        frame.astype(np.float32) * (1.0 - inv_mask)
-        + inv_restored.astype(np.float32) * inv_mask
-    )
-    return np.clip(result, 0, 255).astype(np.uint8)
 
 
 def _preprocess_face(aligned_face: np.ndarray) -> np.ndarray:
@@ -291,9 +236,8 @@ def enhance_face(temp_frame: Frame) -> Frame:
                 enhanced_bgr = _postprocess_face(output_tensor)
 
             # The model may output at a different resolution than its input
-            # (e.g. input 512x512 → output 1024x1024).  Resize the enhanced
-            # face back to the alignment size so the inverse affine maps
-            # correctly.
+            # (e.g. input 512x512 → output 1024x1024). Resize enhanced back to
+            # the alignment size so the inverse affine maps correctly.
             eh, ew = enhanced_bgr.shape[:2]
             if eh != align_size or ew != align_size:
                 enhanced_bgr = cv2.resize(
@@ -302,9 +246,15 @@ def enhance_face(temp_frame: Frame) -> Frame:
                     interpolation=cv2.INTER_LANCZOS4,
                 )
 
-            # Paste enhanced face back onto the frame
-            result_frame = _paste_back(
-                result_frame, enhanced_bgr, affine_matrix, output_size=align_size
+            inv_matrix = cv2.invertAffineTransform(affine_matrix)
+            result_frame = blend_enhanced_into_frame(
+                result_frame,
+                face,
+                enhanced_bgr,
+                aligned_face,
+                inv_matrix,
+                affine_matrix,
+                align_size,
             )
         except Exception as e:
             print(f"{NAME}: Error enhancing a face: {e}")
