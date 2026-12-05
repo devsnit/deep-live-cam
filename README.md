@@ -1,3 +1,179 @@
+## Instalare pas cu pas în română — Windows 10/11
+
+Acesta este repository-ul **devsnit/deep-live-cam**, bazat pe [hacksider/Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam), cu modificări pentru CUDA, captură live și interfață. Tutorialul de mai jos este pentru această versiune, pe Windows 64-bit. Documentația originală în engleză este păstrată mai jos; unele instrucțiuni vechi despre CUDA și modele nu se mai aplică acestei versiuni.
+
+### 1. Instalează programele necesare
+
+- **Python 3.11, 64-bit**, de pe [python.org](https://www.python.org/downloads/windows/). În instalator bifează **Add python.exe to PATH** și păstrează componentele **pip**, **Tcl/Tk** și **Python Launcher**.
+- **Git pentru Windows**, de pe [git-scm.com](https://git-scm.com/downloads/win).
+- **FFmpeg**, pornind de la [pagina oficială de descărcare](https://ffmpeg.org/download.html). Alege un build pentru Windows, dezarhivează-l și adaugă folderul său `bin` în variabila de mediu `Path` a utilizatorului.
+- **Microsoft Visual C++ Redistributable x64**, conform [instrucțiunilor Microsoft](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+- **Visual Studio Build Tools**, de pe [pagina Microsoft](https://visualstudio.microsoft.com/visual-cpp-build-tools/), cu **Desktop development with C++**, compilatorul MSVC și Windows SDK. Acestea pot fi necesare la compilarea pachetului `insightface`.
+
+Deschide o fereastră nouă de **PowerShell** după instalare și verifică:
+
+```powershell
+py -3.11 --version
+git --version
+ffmpeg -version
+```
+
+Pentru modul live ai nevoie și de o cameră web. Pentru accelerare NVIDIA urmează pasul 5; pentru CPU sau DirectML vezi alternativele de la pasul 7.
+
+### 2. Descarcă proiectul de pe contul nostru
+
+În PowerShell, deschis în folderul în care vrei să păstrezi proiectul:
+
+```powershell
+git clone https://github.com/devsnit/deep-live-cam.git
+cd deep-live-cam
+```
+
+Dacă ai deja proiectul clonat și configurat cu acest repository ca `origin`, intră în folderul lui. Pentru actualizare poți folosi `git pull --ff-only`, după ce ai salvat eventualele modificări locale.
+
+### 3. Creează mediul Python și instalează dependențele
+
+Rulează comenzile din folderul care conține `run.py`:
+
+```powershell
+py -3.11 -m venv venv
+.\venv\Scripts\python.exe -m pip install --upgrade pip setuptools wheel
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+.\venv\Scripts\python.exe -m pip check
+```
+
+Folosim direct Python din `venv`, deci nu trebuie să activezi mediul și nici să schimbi politica PowerShell de executare a scripturilor. Așteaptă terminarea instalării; dacă apare o eroare, rezolv-o înainte de pornire. `pip check` ar trebui să raporteze `No broken requirements found.`
+
+### 4. Descarcă modelele
+
+Folderul `models` și fișierele mari de model **nu sunt incluse în repository**. Creează folderul și descarcă modelul pentru CUDA:
+
+```powershell
+New-Item -ItemType Directory -Force models | Out-Null
+Invoke-WebRequest -Uri "https://huggingface.co/hacksider/deep-live-cam/resolve/main/inswapper_128_fp16.onnx" -OutFile "models\inswapper_128_fp16.onnx"
+```
+
+Pentru prima pornire CUDA, structura minimă este:
+
+```text
+deep-live-cam/
+  models/
+    inswapper_128_fp16.onnx
+  venv/
+  requirements.txt
+  run.py
+```
+
+**CPU și DirectML:** codul acestei versiuni încarcă `models/inswapper_128.onnx` pentru aceste moduri. Ai nevoie și de modelul original cu acest nume, din sursa/distribuția InsightFace pe care o folosești, respectând condițiile modelului. Păstrează și fișierul FP16: verificarea inițială a aplicației îl cere. Nu redenumi modelul FP16 pentru a-l prezenta drept varianta originală.
+
+**Îmbunătățirea feței este opțională:** procesorul `face_enhancer` din această versiune cere exact `models/gfpgan-1024.onnx`. Fișierul `GFPGANv1.4.onnx` din tutorialul original nu este un înlocuitor garantat. Lasă îmbunătățirea dezactivată la primul test dacă nu ai modelul compatibil. Alte opțiuni de îmbunătățire pot cere propriile modele.
+
+La prima utilizare, InsightFace poate descărca suplimentar modele pentru detectarea fețelor. Păstrează conexiunea la internet și așteaptă terminarea descărcărilor.
+
+### 5. Configurează NVIDIA / CUDA
+
+`requirements.txt` fixează **onnxruntime-gpu==1.24.4**. Pentru acest pachet folosește **CUDA Toolkit 12.8** și **cuDNN 9 pentru CUDA 12**. Compatibilitatea este descrisă în [documentația oficială ONNX Runtime](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements).
+
+1. Instalează un driver NVIDIA compatibil cu placa ta și cu versiunea CUDA aleasă.
+2. Instalează [CUDA Toolkit 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive).
+3. Instalează [cuDNN 9](https://developer.nvidia.com/cudnn-downloads), alegând varianta pentru CUDA 12.
+4. În **Environment Variables → Path**, adaugă folderul `bin` al CUDA și folderul care conține efectiv `cudnn64_9.dll`. Dacă distribuția cuDNN are subfoldere, folosește folderul cu DLL-urile, nu rădăcina arhivei.
+5. Închide și redeschide PowerShell.
+
+Dacă ai mai multe versiuni CUDA, poți indica versiunea dorită doar pentru fereastra PowerShell curentă:
+
+```powershell
+$env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+$env:DEEP_LIVE_CAM_CUDA_BIN = "$env:CUDA_PATH\bin"
+```
+
+Dacă DLL-urile cuDNN sunt într-un folder separat, setează și `DEEP_LIVE_CAM_CUDNN_BIN` la calea reală a acelui folder înainte de pornire.
+
+**CUDA 13 instalat singur nu înlocuiește CUDA 12 pentru pachetul fixat în acest proiect.** Pentru tutorialul de față, instalează CUDA 12.8 alături de el. Nu instala automat cea mai nouă versiune `onnxruntime-gpu`: versiunile noi pot avea alte cerințe CUDA. Nu este necesar PyTorch pentru procesorul GFPGAN ONNX din această versiune.
+
+Verifică încărcarea efectivă a modelului pe GPU:
+
+```powershell
+.\venv\Scripts\python.exe scripts\check_cuda_ort.py
+```
+
+În rezultatul `inswapper session.get_providers()`, primul provider trebuie să fie **CUDAExecutionProvider**. Faptul că acesta apare doar la `get_available_providers()` nu confirmă că modelul rulează efectiv pe GPU. Dacă apare primul `CPUExecutionProvider`, verifică DLL-urile CUDA/cuDNN și mesajele de eroare.
+
+### 6. Pornește aplicația și camera
+
+Pentru prima încercare, folosește captura 720p:
+
+```powershell
+.\run_live_cuda.bat
+```
+
+Echivalentul explicit este:
+
+```powershell
+.\venv\Scripts\python.exe run.py --execution-provider cuda --live-width 1280 --live-height 720
+```
+
+În interfață, selectează imaginea sursă cu fața, alege camera și apasă **Live**. La primul test lasă îmbunătățirea feței dezactivată. Prima pornire poate dura mai mult din cauza descărcării și încărcării modelelor.
+
+Pentru o cameră care suportă 4K:
+
+```powershell
+.\run_live_4k_cuda.bat
+```
+
+4K solicită mai mult camera, conexiunea USB și calculatorul; nu garantează procesare la 30 FPS. Dacă imaginea se mișcă greu, încearcă presetul rapid:
+
+```powershell
+.\venv\Scripts\python.exe run.py --execution-provider cuda --live-fast
+```
+
+### 7. Alternative: CPU și DirectML
+
+**CPU, fără CUDA:** după instalarea dependențelor și a modelelor necesare de la pasul 4:
+
+```powershell
+.\venv\Scripts\python.exe run.py --execution-provider cpu --live-fast
+```
+
+Procesarea pe CPU poate fi prea lentă pentru un live fluid.
+
+**DirectML, pe o placă video compatibilă DirectX 12:** instalează varianta ONNX Runtime pentru DirectML în locul celei CUDA, în același `venv`:
+
+```powershell
+.\venv\Scripts\python.exe -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml
+.\venv\Scripts\python.exe -m pip install onnxruntime-directml
+.\venv\Scripts\python.exe -m pip check
+.\venv\Scripts\python.exe run.py --execution-provider dml --live-fast
+```
+
+Opțiunea CLI a acestui proiect este **`dml`**. Vezi și [cerințele oficiale DirectML](https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html#requirements). Ai nevoie de `inswapper_128.onnx`, conform pasului 4. Evită instalarea simultană a mai multor variante ONNX Runtime, deoarece folosesc același modul Python.
+
+Pentru revenire la CUDA:
+
+```powershell
+.\venv\Scripts\python.exe -m pip uninstall -y onnxruntime onnxruntime-directml onnxruntime-gpu
+.\venv\Scripts\python.exe -m pip install onnxruntime-gpu==1.24.4
+.\venv\Scripts\python.exe scripts\check_cuda_ort.py
+```
+
+### Probleme frecvente
+
+| Problemă | Ce verifici |
+| --- | --- |
+| `py`, `git` sau `ffmpeg` nu este recunoscut | Instalarea și variabila `Path`; deschide un terminal nou. |
+| Eroare la construirea `insightface` / lipsă Microsoft Visual C++ | Instalează Build Tools cu MSVC, Windows SDK și componenta C++ de la pasul 1, apoi repetă instalarea dependențelor. |
+| `No matching distribution found` | Folosește Python 3.11 64-bit, actualizează pip și verifică numele/versiunea pachetului raportat. |
+| Lipsește `cublasLt64_12.dll` sau `cudnn64_9.dll` | Verifică CUDA 12.8, cuDNN 9 pentru CUDA 12 și folderele DLL din `Path`. |
+| Model lipsă | Verifică numele exact, extensia și folderul `models`; nu salva o pagină HTML în locul fișierului ONNX. |
+| Camera nu pornește | Permite accesul aplicațiilor desktop la cameră în setările Windows și închide alte aplicații care o folosesc. |
+| FPS mic | Verifică providerul activ cu scriptul de diagnostic, încearcă `--live-fast` și dezactivează îmbunătățirea feței. |
+
+Acest ghid descrie instalarea conform codului și dependențelor din repository; nu reprezintă o instalare verificată pe fiecare configurație hardware. Folderul `venv`, modelele și setările locale sunt excluse prin `.gitignore` și trebuie refăcute pe un calculator nou.
+
+---
+
+## Documentația originală / Original documentation
+
 <h1 align="center">Deep-Live-Cam 2.1</h1>
 
 <p align="center">
